@@ -28,6 +28,7 @@ def render_agent_script(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 [Net.ServicePointManager]::DefaultConnectionLimit = 32
+[Net.ServicePointManager]::Expect100Continue = $false
 
 if (-not $ServerUrl -or -not $Token) {
     Write-Host "ERROR: ServerUrl and Token are required." -ForegroundColor Red
@@ -858,27 +859,29 @@ namespace AssetAgent
                         return;
                     }
                     FileInfo fi = new FileInfo(winPath);
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/api/agent/transfers/" + transferId + "/stream");
-                    req.Method = "POST";
-                    req.ContentType = "application/octet-stream";
-                    req.Headers["X-Node-Token"] = token;
-                    req.Headers["X-File-Size"] = fi.Length.ToString();
-                    req.AllowWriteStreamBuffering = false;
-                    req.ContentLength = fi.Length;
-                    req.Timeout = 300000;
-                    req.ReadWriteTimeout = 120000;
+                    long totalSize = fi.Length;
+                    int chunkSize = 4 * 1024 * 1024; // 4 MB chunks avoid Render/Cloudflare 100s single-POST timeouts
+                    byte[] buf = new byte[chunkSize];
 
-                    byte[] buf = new byte[262144];
                     using (FileStream fs = new FileStream(winPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (Stream reqStream = req.GetRequestStream())
                     {
-                        int read;
-                        while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                        if (totalSize == 0)
                         {
-                            reqStream.Write(buf, 0, read);
+                            PostChunkWithRetry(baseUrl, token, transferId, totalSize, buf, 0, true);
+                        }
+                        else
+                        {
+                            long sentBytes = 0;
+                            while (sentBytes < totalSize)
+                            {
+                                int read = fs.Read(buf, 0, buf.Length);
+                                if (read <= 0) break;
+                                sentBytes += read;
+                                bool isEof = (sentBytes >= totalSize);
+                                PostChunkWithRetry(baseUrl, token, transferId, totalSize, buf, read, isEof);
+                            }
                         }
                     }
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
                 }
                 catch (Exception ex)
                 {
@@ -887,6 +890,44 @@ namespace AssetAgent
             });
             t.IsBackground = true;
             t.Start();
+        }
+
+        private static void PostChunkWithRetry(string baseUrl, string token, string transferId, long totalSize, byte[] buf, int count, bool isEof)
+        {
+            Exception lastErr = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    string url = baseUrl + "/api/agent/transfers/" + transferId + "/chunk?eof=" + (isEof ? "1" : "0");
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                    req.Method = "POST";
+                    req.ContentType = "application/octet-stream";
+                    req.Headers["X-Node-Token"] = token;
+                    req.Headers["X-File-Size"] = totalSize.ToString();
+                    req.ServicePoint.Expect100Continue = false;
+                    req.AllowWriteStreamBuffering = false;
+                    req.ContentLength = count;
+                    req.Timeout = 90000;
+                    req.ReadWriteTimeout = 60000;
+
+                    if (count > 0)
+                    {
+                        using (Stream reqStream = req.GetRequestStream())
+                        {
+                            reqStream.Write(buf, 0, count);
+                        }
+                    }
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex;
+                    Thread.Sleep(400 * (attempt + 1));
+                }
+            }
+            if (lastErr != null) throw lastErr;
         }
 
         private static void ReportPullError(string baseUrl, string token, string transferId, string err)

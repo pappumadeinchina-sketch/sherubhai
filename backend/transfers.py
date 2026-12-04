@@ -145,7 +145,7 @@ class TransferManager:
                 pass
 
     async def pull_to_local_file(
-        self, hub: NodeHub, hostname: str, win_path: str, dest_path: Path, timeout_start: float = 20.0
+        self, hub: NodeHub, hostname: str, win_path: str, dest_path: Path, timeout_start: float = 45.0
     ) -> int:
         """Pull a file from an online agent straight to a local path on the server."""
         transfer = self.create_pull(hostname, win_path)
@@ -174,7 +174,7 @@ class TransferManager:
             written = 0
             with tmp_dest.open("wb") as fp:
                 while True:
-                    chunk = await asyncio.wait_for(transfer.queue.get(), timeout=60.0)
+                    chunk = await asyncio.wait_for(transfer.queue.get(), timeout=120.0)
                     if chunk is None:
                         break
                     fp.write(chunk)

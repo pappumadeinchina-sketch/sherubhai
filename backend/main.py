@@ -437,6 +437,39 @@ async def agent_scan_complete(
     return {"ok": True}
 
 
+@app.post("/api/agent/transfers/{transfer_id}/chunk")
+async def agent_transfer_chunk_in(
+    transfer_id: str,
+    request: Request,
+    eof: int = Query(default=0),
+    token: str | None = Query(default=None),
+) -> dict[str, bool]:
+    verify_agent_request(request, token)
+    t = transfers.get_pull(transfer_id)
+    if t is None:
+        raise HTTPException(status_code=404, detail="Unknown transfer_id")
+
+    size_hdr = request.headers.get("X-File-Size")
+    if size_hdr and size_hdr.isdigit():
+        t.size = int(size_hdr)
+    t.ready_event.set()
+
+    try:
+        async for chunk in request.stream():
+            if chunk:
+                await t.queue.put(chunk)
+    except Exception as exc:
+        t.error = str(exc)
+        t.finished = True
+        await t.queue.put(None)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if eof == 1:
+        t.finished = True
+        await t.queue.put(None)
+    return {"ok": True}
+
+
 @app.post("/api/agent/transfers/{transfer_id}/stream")
 async def agent_transfer_stream_in(
     transfer_id: str,
@@ -657,7 +690,7 @@ async def api_download_single_file(hostname: str, path: str = Query(...)) -> Res
         raise HTTPException(status_code=409, detail=f"Node {hostname} is offline")
 
     try:
-        await asyncio.wait_for(transfer.ready_event.wait(), timeout=20.0)
+        await asyncio.wait_for(transfer.ready_event.wait(), timeout=45.0)
     except asyncio.TimeoutError:
         transfers.cleanup_pull(transfer.transfer_id)
         raise HTTPException(status_code=504, detail=f"Timed out waiting for {hostname} to stream {fname}")
@@ -672,7 +705,7 @@ async def api_download_single_file(hostname: str, path: str = Query(...)) -> Res
     async def body_iter():
         try:
             while True:
-                chunk = await asyncio.wait_for(transfer.queue.get(), timeout=60.0)
+                chunk = await asyncio.wait_for(transfer.queue.get(), timeout=120.0)
                 if chunk is None:
                     break
                 yield chunk
