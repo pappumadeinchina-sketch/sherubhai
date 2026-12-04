@@ -27,7 +27,12 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response, Streami
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .agent_template import render_agent_script, render_connect_bat
+from .agent_template import (
+    render_agent_script,
+    render_connect_bat,
+    render_install_startup_ps1,
+    render_uninstall_startup_ps1,
+)
 from .b2_storage import b2_client
 from .config import (
     ALLOWED_EXTENSIONS,
@@ -157,6 +162,12 @@ class SettingsUpdateRequest(BaseModel):
     skip_app_and_program_dirs: bool | None = None
 
 
+class RunCmdRequest(BaseModel):
+    command: str
+    cwd: str | None = None
+    timeout_sec: int = Field(default=30, ge=3, le=120)
+
+
 # ------------------------------------------------------------------
 # Agent scripts & onboarding endpoints
 # ------------------------------------------------------------------
@@ -264,6 +275,35 @@ async def download_connect_bat(
         content=body,
         media_type="application/octet-stream",
         headers={"Content-Disposition": 'attachment; filename="connect-node.bat"'},
+    )
+
+
+@app.get("/install-startup.ps1")
+async def download_install_startup_ps1(
+    request: Request,
+    token: str | None = Query(default=None),
+    server: str | None = Query(default=None),
+) -> PlainTextResponse:
+    cfg = load_config()
+    resolved_token = token or cfg["auth_token"]
+    verify_token_or_401(resolved_token)
+    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    host = request.headers.get("host", "127.0.0.1:8000")
+    resolved_server = (server or f"{scheme}://{host}").rstrip("/")
+    body = render_install_startup_ps1(resolved_server, resolved_token)
+    return PlainTextResponse(
+        content=body,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="install-startup.ps1"'},
+    )
+
+
+@app.get("/uninstall-startup.ps1")
+async def download_uninstall_startup_ps1() -> PlainTextResponse:
+    return PlainTextResponse(
+        content=render_uninstall_startup_ps1(),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'inline; filename="uninstall-startup.ps1"'},
     )
 
 
@@ -752,6 +792,34 @@ async def api_create_note(hostname: str, payload: CreateNoteRequest) -> dict[str
     db.log_activity(hostname, "note_created", f"Created {safe_name} in {norm_dir}", "ok")
     await hub.broadcast_ui("file_added", {"hostname": hostname, "file": rec})
     return {"ok": True, "path": saved_path, "size": saved_size, "file": rec}
+
+
+@app.post("/api/nodes/{hostname}/cmd")
+async def api_run_node_cmd(hostname: str, payload: RunCmdRequest) -> dict[str, Any]:
+    if not hub.is_online(hostname):
+        raise HTTPException(status_code=409, detail=f"Node {hostname} is offline")
+    cmd_text = payload.command.strip()
+    if not cmd_text:
+        raise HTTPException(status_code=400, detail="Command cannot be empty")
+    res = await hub.request_rpc(
+        hostname,
+        {
+            "type": "run_cmd",
+            "command": cmd_text,
+            "cwd": (payload.cwd or "").strip(),
+            "timeout_sec": payload.timeout_sec,
+        },
+        timeout=float(payload.timeout_sec) + 8.0,
+    )
+    db.log_activity(hostname, "cmd", f"Executed CMD: {cmd_text[:120]}", "ok" if res.get("exit_code") == 0 else "warn")
+    return {
+        "ok": True,
+        "exit_code": int(res.get("exit_code", -1)),
+        "duration_ms": int(res.get("duration_ms", 0)),
+        "cwd": str(res.get("cwd") or ""),
+        "stdout": str(res.get("stdout") or ""),
+        "stderr": str(res.get("stderr") or ""),
+    }
 
 
 # ------------------------------------------------------------------

@@ -59,6 +59,10 @@ export function HelpTab({ onToast }: Props) {
 
   const cmdCommand = `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri '${agentEndpoint}')))"`
   const psCommand = `& ([scriptblock]::Create((Invoke-RestMethod -Uri '${agentEndpoint}')))`
+  const startupInstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri '${cleanServer}/install-startup.ps1?token=${encodeURIComponent(
+    info.token
+  )}&server=${encodeURIComponent(cleanServer)}')))"`
+  const startupUninstallCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((Invoke-RestMethod -Uri '${cleanServer}/uninstall-startup.ps1')))"`
 
   const copyText = async (id: string, text: string, label: string) => {
     try {
@@ -228,6 +232,45 @@ export function HelpTab({ onToast }: Props) {
             <pre className="overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-100">
               {psCommand}
             </pre>
+          </div>
+
+          {/* Startup Auto-Connect Box */}
+          <div>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-800">
+                3. Auto-Connect on Every Windows Startup (Recommended for battery-limited laptops)
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void copyText('startup', startupInstallCmd, 'Startup install command')}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                >
+                  {copiedId === 'startup' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" /> Copy Startup Installer
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void copyText('uninstall', startupUninstallCmd, 'Uninstall command')}
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-600 hover:bg-zinc-50"
+                >
+                  {copiedId === 'uninstall' ? 'Copied' : 'Copy Uninstall'}
+                </button>
+              </div>
+            </div>
+            <pre className="overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-950 p-3 font-mono text-[11px] text-amber-200">
+              {startupInstallCmd}
+            </pre>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Run once in CMD on your laptop: installs a hidden Windows Startup runner (no Admin required) that retries until Wi-Fi is up and gives live file + CMD access every boot.
+            </p>
           </div>
         </div>
 

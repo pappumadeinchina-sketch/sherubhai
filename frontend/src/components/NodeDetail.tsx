@@ -17,6 +17,7 @@ import {
   Search,
   ShieldCheck,
   Square,
+  Terminal,
   UploadCloud,
 } from 'lucide-react'
 import { api } from '../api'
@@ -60,7 +61,7 @@ export function NodeDetail({
   onOpenUploadForDir,
   onToast,
 }: Props) {
-  const [viewMode, setViewMode] = useState<'files' | 'tree'>('files')
+  const [viewMode, setViewMode] = useState<'files' | 'tree' | 'cmd'>('files')
   const [searchQ, setSearchQ] = useState('')
   const [extFilter, setExtFilter] = useState('')
   const [driveFilter, setDriveFilter] = useState('')
@@ -84,6 +85,39 @@ export function NodeDetail({
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteInitialDir, setNoteInitialDir] = useState('')
   const [actionBusy, setActionBusy] = useState(false)
+
+  // Remote CMD console state
+  const [cmdInput, setCmdInput] = useState('')
+  const [cmdCwd, setCmdCwd] = useState('')
+  const [cmdRunning, setCmdRunning] = useState(false)
+  const [cmdLog, setCmdLog] = useState<
+    Array<{ command: string; cwd: string; exit_code: number; duration_ms: number; stdout: string; stderr: string }>
+  >([])
+
+  const handleRunCmd = async (overrideCmd?: string) => {
+    const text = (overrideCmd ?? cmdInput).trim()
+    if (!text || !node.online) return
+    setCmdRunning(true)
+    if (!overrideCmd) setCmdInput('')
+    try {
+      const res = await api.runCmd(node.hostname, text, cmdCwd.trim())
+      setCmdLog((prev) => [
+        {
+          command: text,
+          cwd: res.cwd,
+          exit_code: res.exit_code,
+          duration_ms: res.duration_ms,
+          stdout: res.stdout,
+          stderr: res.stderr,
+        },
+        ...prev,
+      ])
+    } catch (err) {
+      onToast('CMD failed', err instanceof Error ? err.message : undefined, 'error')
+    } finally {
+      setCmdRunning(false)
+    }
+  }
 
   const isScanning = node.online && node.scan_status === 'scanning'
   const workers = node.scan_progress?.workers || []
@@ -584,6 +618,17 @@ export function NodeDetail({
             >
               Folder Tree ({node.dir_count.toLocaleString()})
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('cmd')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                viewMode === 'cmd'
+                  ? 'bg-white text-zinc-900 shadow-sm'
+                  : 'text-zinc-500 hover:text-zinc-900'
+              }`}
+            >
+              <Terminal className="h-3.5 w-3.5 text-emerald-600" /> CMD Terminal
+            </button>
           </div>
 
           {viewMode === 'files' ? (
@@ -750,7 +795,7 @@ export function NodeDetail({
               </div>
             )}
           </div>
-        ) : (
+        ) : viewMode === 'tree' ? (
           <div>
             {rootDirs.length === 0 ? (
               <div className="py-12 text-center text-xs text-zinc-400">
@@ -761,6 +806,119 @@ export function NodeDetail({
             ) : (
               <div>{rootDirs.map((d) => renderTreeBranch(d, 0))}</div>
             )}
+          </div>
+        ) : (
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-zinc-500">Quick Checks:</span>
+                {[
+                  {
+                    label: 'Battery % & Health',
+                    cmd: 'wmic path Win32_Battery get EstimatedChargeRemaining,BatteryStatus,EstimatedRunTime',
+                  },
+                  {
+                    label: 'Boot & OS',
+                    cmd: 'systeminfo | findstr /B /C:"OS Name" /C:"System Boot Time"',
+                  },
+                  {
+                    label: 'Disk Space',
+                    cmd: 'wmic logicaldisk get caption,freespace,size',
+                  },
+                  {
+                    label: 'Top Processes',
+                    cmd: 'powershell -NoProfile -Command "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10 Name,Id,CPU,@{N=\'MB\';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize"',
+                  },
+                ].map((q) => (
+                  <button
+                    key={q.label}
+                    type="button"
+                    disabled={!node.online || cmdRunning}
+                    onClick={() => void handleRunCmd(q.cmd)}
+                    className="rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800 disabled:opacity-40"
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+              {cmdLog.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCmdLog([])}
+                  className="text-xs text-zinc-400 hover:text-zinc-700"
+                >
+                  Clear Output
+                </button>
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleRunCmd()
+              }}
+              className="flex flex-wrap gap-2"
+            >
+              <input
+                type="text"
+                value={cmdCwd}
+                onChange={(e) => setCmdCwd(e.target.value)}
+                placeholder="Working dir (optional, e.g. C:\Users)"
+                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-800 focus:border-emerald-500 focus:outline-none sm:w-60"
+              />
+              <input
+                type="text"
+                value={cmdInput}
+                onChange={(e) => setCmdInput(e.target.value)}
+                disabled={!node.online || cmdRunning}
+                placeholder={
+                  node.online
+                    ? 'Enter Windows CMD command (e.g. dir, ipconfig, powercfg /batteryreport)...'
+                    : 'Node is offline — CMD available when computer turns on'
+                }
+                className="min-w-[220px] flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 focus:border-emerald-500 focus:outline-none disabled:bg-zinc-50"
+              />
+              <button
+                type="submit"
+                disabled={!node.online || cmdRunning || !cmdInput.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+              >
+                {cmdRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Terminal className="h-3.5 w-3.5" />}
+                Run CMD
+              </button>
+            </form>
+
+            <div className="max-h-[420px] space-y-2 overflow-y-auto rounded-lg border border-zinc-200 bg-zinc-950 p-3 font-mono text-xs text-zinc-100">
+              {cmdLog.length === 0 ? (
+                <div className="py-6 text-center text-zinc-500">
+                  Run any Windows <code className="text-emerald-400">cmd.exe</code> command on{' '}
+                  <span className="text-zinc-300">{node.hostname}</span> above.
+                </div>
+              ) : (
+                cmdLog.map((entry, idx) => (
+                  <div key={idx} className="border-b border-zinc-800 pb-2.5 last:border-b-0 last:pb-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-emerald-400">
+                        {entry.cwd}&gt; {entry.command}
+                      </span>
+                      <span className={entry.exit_code === 0 ? 'text-zinc-400' : 'text-red-400'}>
+                        exit {entry.exit_code} · {entry.duration_ms}ms
+                      </span>
+                    </div>
+                    {entry.stdout && (
+                      <pre className="mt-1 whitespace-pre-wrap break-words text-[11px] text-zinc-200">
+                        {entry.stdout}
+                      </pre>
+                    )}
+                    {entry.stderr && (
+                      <pre className="mt-1 whitespace-pre-wrap break-words text-[11px] text-red-400">
+                        {entry.stderr}
+                      </pre>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -269,4 +269,24 @@ export const api = {
     const qs = new URLSearchParams({ key, file_id: fileId })
     return reqJson(`/api/b2/file?${qs}`, { method: 'DELETE' })
   },
+
+  runCmd(
+    hostname: string,
+    command: string,
+    cwd = '',
+    timeout_sec = 30
+  ): Promise<{
+    ok: boolean
+    exit_code: number
+    duration_ms: number
+    cwd: string
+    stdout: string
+    stderr: string
+  }> {
+    return reqJson(`/api/nodes/${encodeURIComponent(hostname)}/cmd`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command, cwd, timeout_sec }),
+    })
+  },
 }

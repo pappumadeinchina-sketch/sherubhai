@@ -942,6 +942,84 @@ namespace AssetAgent
             return dest + "|" + written.ToString();
         }
     }
+
+    public static class CmdRunner
+    {
+        private static string Truncate(string s, int maxLen)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.Length <= maxLen) return s;
+            return s.Substring(0, maxLen) + "\r\n... [output truncated at 256 KB]";
+        }
+
+        public static void RunAsync(string command, string cwd, int timeoutSec, string requestId, ConcurrentQueue<string> outQueue)
+        {
+            Thread t = new Thread(delegate()
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                string stdout = "";
+                string stderr = "";
+                int exitCode = -1;
+                string usedCwd = string.IsNullOrEmpty(cwd) || !Directory.Exists(cwd)
+                    ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                    : cwd;
+                if (timeoutSec < 3) timeoutSec = 3;
+                if (timeoutSec > 120) timeoutSec = 120;
+
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = "cmd.exe";
+                    psi.Arguments = "/c " + command;
+                    psi.WorkingDirectory = usedCwd;
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+
+                    using (Process p = new Process())
+                    {
+                        p.StartInfo = psi;
+                        p.Start();
+                        System.Threading.Tasks.Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+                        System.Threading.Tasks.Task<string> errTask = p.StandardError.ReadToEndAsync();
+
+                        if (!p.WaitForExit(timeoutSec * 1000))
+                        {
+                            try { p.Kill(); } catch { }
+                            stderr = "Command timed out after " + timeoutSec.ToString() + "s.";
+                            exitCode = -1;
+                        }
+                        else
+                        {
+                            exitCode = p.ExitCode;
+                        }
+                        try { if (outTask.Wait(1500)) stdout = outTask.Result; } catch { }
+                        try { if (errTask.Wait(1500)) stderr = string.IsNullOrEmpty(stderr) ? errTask.Result : (stderr + "\r\n" + errTask.Result); } catch { }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    stderr = ex.Message;
+                    exitCode = -1;
+                }
+
+                sw.Stop();
+                StringBuilder sb = new StringBuilder(512);
+                sb.Append("{\"type\":\"run_cmd_result\"");
+                sb.Append(",\"request_id\":\"").Append(JsonUtil.Escape(requestId)).Append('"');
+                sb.Append(",\"exit_code\":").Append(exitCode);
+                sb.Append(",\"duration_ms\":").Append(sw.ElapsedMilliseconds);
+                sb.Append(",\"cwd\":\"").Append(JsonUtil.Escape(usedCwd)).Append('"');
+                sb.Append(",\"stdout\":\"").Append(JsonUtil.Escape(Truncate(stdout, 262144))).Append('"');
+                sb.Append(",\"stderr\":\"").Append(JsonUtil.Escape(Truncate(stderr, 65536))).Append('"');
+                sb.Append('}');
+                outQueue.Enqueue(sb.ToString());
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+    }
 }
 '@
 
@@ -1017,10 +1095,10 @@ function Get-LocalIPv4 {
 
 $scanner = New-Object AssetAgent.FastScanner($ServerUrl, $Token, $env:COMPUTERNAME, $SkipWindowsDir, $SkipAppAndProgramDirs)
 $wsSendLock = New-Object System.Threading.SemaphoreSlim(1, 1)
+$outboundWsQueue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
 
-function Send-WsJson($ws, $obj) {
+function Send-WsRaw($ws, [string]$json) {
     if ($ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) { return }
-    $json = ($obj | ConvertTo-Json -Depth 8 -Compress)
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
     $seg = New-Object System.ArraySegment[byte](,$bytes)
     $wsSendLock.Wait()
@@ -1031,6 +1109,11 @@ function Send-WsJson($ws, $obj) {
     } finally {
         [void]$wsSendLock.Release()
     }
+}
+
+function Send-WsJson($ws, $obj) {
+    $json = ($obj | ConvertTo-Json -Depth 8 -Compress)
+    Send-WsRaw $ws $json
 }
 
 function Build-WsUri($baseUrl, $token, $hostname) {
@@ -1086,7 +1169,13 @@ while ($true) {
         $lastHb = [DateTime]::UtcNow
 
         while ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) {
-            $finishedInWait = $recvTask.Wait(1500)
+            $finishedInWait = $recvTask.Wait(350)
+
+            $queuedJson = $null
+            while ($outboundWsQueue.TryDequeue([ref]$queuedJson)) {
+                Send-WsRaw $ws $queuedJson
+            }
+
             $now = [DateTime]::UtcNow
             if (($now - $lastHb).TotalSeconds -ge 4 -or ($scanner.IsRunning -and ($now - $lastHb).TotalSeconds -ge 1.5)) {
                 $lastHb = $now
@@ -1189,6 +1278,12 @@ while ($true) {
                             }
                         }
                     }
+                    elseif ($ctype -eq "run_cmd") {
+                        $cmdText = [string]$cmd.command
+                        $cwd = if ($cmd.cwd) { [string]$cmd.cwd } else { "" }
+                        $timeoutSec = if ($cmd.timeout_sec) { [int]$cmd.timeout_sec } else { 30 }
+                        [AssetAgent.CmdRunner]::RunAsync($cmdText, $cwd, $timeoutSec, [string]$reqId, $outboundWsQueue)
+                    }
                     elseif ($ctype -eq "ping") {
                         Send-WsJson $ws @{ type = "pong"; request_id = $reqId }
                     }
@@ -1227,3 +1322,76 @@ def render_connect_bat(server_url: str, token: str) -> str:
         f'powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod -Uri \'{server_url}/agent.ps1?token={token}&server={server_url}\')"\r\n'
         "pause\r\n"
     )
+
+
+def render_install_startup_ps1(server_url: str, token: str) -> str:
+    """Install a persistent hidden Windows Startup runner so the laptop auto-connects every boot."""
+    clean_url = server_url.rstrip("/")
+    return f'''$ErrorActionPreference = "Stop"
+$dir = Join-Path $env:LOCALAPPDATA "AssetInventoryAgent"
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+$runnerPath = Join-Path $dir "run-agent.ps1"
+$cachedAgentPath = Join-Path $dir "agent-cached.ps1"
+$startupDir = [Environment]::GetFolderPath("Startup")
+$vbsPath = Join-Path $startupDir "AssetInventoryAgent.vbs"
+
+$runnerContent = @'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$serverUrl = "{clean_url}"
+$token = "{token}"
+$cachedPath = "{clean_url}"
+$dir = Join-Path $env:LOCALAPPDATA "AssetInventoryAgent"
+$cachedAgent = Join-Path $dir "agent-cached.ps1"
+$agentUri = "$serverUrl/agent.ps1?token=$([Uri]::EscapeDataString($token))&server=$([Uri]::EscapeDataString($serverUrl))"
+
+while ($true) {{
+    try {{
+        $scriptText = Invoke-RestMethod -Uri $agentUri -TimeoutSec 20
+        if ($scriptText -and $scriptText.Contains("AssetAgent")) {{
+            [System.IO.File]::WriteAllText($cachedAgent, $scriptText, (New-Object System.Text.UTF8Encoding($false)))
+        }}
+    }} catch {{}}
+
+    if (Test-Path $cachedAgent) {{
+        try {{
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cachedAgent -ServerUrl $serverUrl -Token $token
+        }} catch {{}}
+    }}
+    Start-Sleep -Seconds 5
+}}
+'@
+
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($runnerPath, $runnerContent, $utf8)
+
+$vbsContent = "Set objShell = CreateObject(`"WScript.Shell`")`r`nobjShell.Run `"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"`"$runnerPath`"`"`", 0, False`r`n"
+[System.IO.File]::WriteAllText($vbsPath, $vbsContent, $utf8)
+
+# Pre-cache agent.ps1 right now and start immediately in background
+try {{
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $agentUri = "{clean_url}/agent.ps1?token=$([Uri]::EscapeDataString('{token}'))&server=$([Uri]::EscapeDataString('{clean_url}'))"
+    $txt = Invoke-RestMethod -Uri $agentUri -TimeoutSec 20
+    if ($txt -and $txt.Contains("AssetAgent")) {{
+        [System.IO.File]::WriteAllText($cachedAgentPath, $txt, $utf8)
+    }}
+}} catch {{}}
+
+Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`""
+Write-Host "Installed! $env:COMPUTERNAME will now auto-connect on every Windows startup and is starting in the background now." -ForegroundColor Green
+'''
+
+
+def render_uninstall_startup_ps1() -> str:
+    return r'''$startupDir = [Environment]::GetFolderPath("Startup")
+$vbsPath = Join-Path $startupDir "AssetInventoryAgent.vbs"
+$dir = Join-Path $env:LOCALAPPDATA "AssetInventoryAgent"
+if (Test-Path $vbsPath) { Remove-Item $vbsPath -Force }
+if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'AssetInventoryAgent' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Write-Host "Uninstalled AssetInventoryAgent startup runner." -ForegroundColor Yellow
+'''
+
