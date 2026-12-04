@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: asset-inventory-orchestrator
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ORCH_AUTH_TOKEN
+        generateValue: true
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APPLICATION_KEY
+        sync: false
+      - key: B2_BUCKET_NAME
+        sync: false
